@@ -29,7 +29,8 @@ def _out(task: svc.Task) -> TaskOut:
 
 @router.get("/health")
 def health() -> dict:
-    return {"status": "ok", "tasks": svc.get_service().count()}
+    service = svc.get_service()
+    return {"status": "ok", "db": service.backend, "tasks": service.count()}
 
 
 @router.get("/tasks", response_model=List[TaskOut])
@@ -63,7 +64,11 @@ def list_tasks(
 
 @router.post("/tasks", response_model=TaskOut, status_code=201)
 def create_task(body: TaskCreate) -> TaskOut:
-    return _out(svc.create_task(body.text, assignee=body.assignee, due=body.due, status=body.status))
+    return _out(
+        svc.create_task(
+            body.text, assignee=body.assignee, due=body.due, status=body.status
+        )
+    )
 
 
 @router.get("/tasks/{task_id}", response_model=TaskOut)

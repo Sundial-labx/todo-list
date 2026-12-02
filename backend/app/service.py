@@ -3,9 +3,8 @@ from __future__ import annotations
 import logging
 import os
 import re
-import sqlite3
 import threading
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -22,6 +21,8 @@ from typing import (
     Tuple,
     Union,
 )
+
+from .db import DB_ERRORS, Conn, connect_postgres, connect_sqlite, postgres_url
 
 logger = logging.getLogger("premium_todo.service")
 
@@ -263,6 +264,26 @@ CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status);
 CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks (due);
 """
 
+# Same table for Postgres / Supabase. Row Level Security is switched on with NO policies, so the
+# public Supabase API (anon / authenticated keys) cannot read or write tasks; this backend connects
+# with the database owner role, which bypasses RLS.
+_PG_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS public.tasks (
+    id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    text         text NOT NULL CHECK (char_length(text) BETWEEN 1 AND {MAX_TEXT}),
+    status       text NOT NULL DEFAULT 'todo'
+                 CHECK (status IN ({", ".join(repr(s) for s in STATUS_ORDER)})),
+    assignee     text NOT NULL DEFAULT '',
+    due          date,
+    created      timestamp NOT NULL,
+    completed_at timestamp,
+    prev_status  text NOT NULL DEFAULT 'todo'
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON public.tasks (status);
+CREATE INDEX IF NOT EXISTS idx_tasks_due ON public.tasks (due);
+ALTER TABLE public.tasks ENABLE ROW LEVEL SECURITY;
+"""
+
 _ORDER_SQL = {
     "newest": "created DESC, id DESC",
     "due": "due IS NULL, due ASC, id DESC",
@@ -289,85 +310,110 @@ def default_db_path() -> Path:
 
 
 class TaskService:
-    """CRUD and queries over the task table. Safe to use from several threads."""
+    """CRUD and queries over the task table. Safe to use from several threads.
+
+    Storage is Postgres (e.g. Supabase) when a connection URL is configured, SQLite otherwise.
+    Passing ``db_path`` (or setting TASKS_DB) always selects SQLite.
+    """
 
     def __init__(
         self,
         db_path: Union[str, Path, None] = None,
         *,
         clock: Optional[Callable[[], datetime]] = None,
+        database_url: Optional[str] = None,
     ) -> None:
-        self.db_path = Path(db_path) if db_path is not None else default_db_path()
         self._clock = clock or datetime.now
         self._lock = threading.RLock()
-        try:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise TaskStorageError(
-                f"Cannot create the data folder {self.db_path.parent}: {exc}"
-            ) from exc
+        self._schema_ready = False
+        force_sqlite = db_path is not None or bool(
+            os.environ.get("TASKS_DB") or os.environ.get("TWIN_TASKS_DB")
+        )
+        self.database_url = database_url or (None if force_sqlite else postgres_url())
+        self.backend = "postgres" if self.database_url else "sqlite"
+        self.db_path = Path(db_path) if db_path is not None else default_db_path()
+        if self.backend == "sqlite":
+            try:
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise TaskStorageError(
+                    f"Cannot create the data folder {self.db_path.parent}: {exc}"
+                ) from exc
         with self._read():
-            pass  # creates the file and the schema now, so problems surface at start-up
+            pass  # creates the schema now, so problems surface at start-up
 
     # -- plumbing -----------------------------------------------------------
     def now(self) -> datetime:
         return self._clock().replace(tzinfo=None, microsecond=0)
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.Error:  # e.g. network drives; the default journal still works
-            pass
-        conn.executescript(_SCHEMA)
+    def _connect(self) -> Conn:
+        if self.backend == "postgres":
+            conn = connect_postgres(self.database_url or "")
+            if not self._schema_ready:
+                try:
+                    self._init_postgres_schema(conn)
+                except BaseException:
+                    conn.close()
+                    raise
+                self._schema_ready = True
+            return conn
+        conn = connect_sqlite(self.db_path)
+        conn.raw.executescript(_SCHEMA)
         return conn
 
-    @contextmanager
-    def _read(self) -> Iterator[sqlite3.Connection]:
+    @staticmethod
+    def _init_postgres_schema(conn: Conn) -> None:
+        """Create the table once per process; the advisory lock stops two cold starts racing."""
+        conn.begin()
         try:
-            with closing(self._connect()) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(727419)")
+            conn.execute(_PG_SCHEMA)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+
+    @contextmanager
+    def _read(self) -> Iterator[Conn]:
+        try:
+            conn = self._connect()
+            try:
                 yield conn
-        except sqlite3.Error as exc:
+            finally:
+                conn.close()
+        except DB_ERRORS as exc:
             logger.exception("task database read failed")
             raise TaskStorageError("The task database could not be read.") from exc
 
     @contextmanager
-    def _write(self) -> Iterator[sqlite3.Connection]:
+    def _write(self) -> Iterator[Conn]:
         """One atomic transaction; rolled back on any error."""
         with self._lock:
             try:
                 conn = self._connect()
-            except sqlite3.Error as exc:
+            except DB_ERRORS as exc:
                 logger.exception("task database unavailable")
                 raise TaskStorageError(
                     "The task database could not be opened."
                 ) from exc
             try:
-                conn.execute("BEGIN IMMEDIATE")
+                conn.begin()
                 yield conn
-                conn.execute("COMMIT")
-            except sqlite3.Error as exc:
-                self._rollback(conn)
+                conn.commit()
+            except DB_ERRORS as exc:
+                conn.rollback()
                 logger.exception("task database write failed")
                 raise TaskStorageError(
                     "The task database could not be updated."
                 ) from exc
             except BaseException:
-                self._rollback(conn)
+                conn.rollback()
                 raise
             finally:
                 conn.close()
 
     @staticmethod
-    def _rollback(conn: sqlite3.Connection) -> None:
-        try:
-            conn.execute("ROLLBACK")
-        except sqlite3.Error:
-            pass
-
-    @staticmethod
-    def _to_task(row: sqlite3.Row) -> Task:
+    def _to_task(row: Any) -> Task:
         created = _parse_dt(row["created"]) or datetime.now().replace(microsecond=0)
         return Task(
             id=row["id"],
@@ -380,7 +426,7 @@ class TaskService:
             prev_status=row["prev_status"],
         )
 
-    def _fetch(self, conn: sqlite3.Connection, task_id: int) -> Task:
+    def _fetch(self, conn: Conn, task_id: int) -> Task:
         row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if row is None:
             raise TaskNotFoundError(f"No task with id {task_id}.")
@@ -401,13 +447,16 @@ class TaskService:
         status_v = validate_status(status)
         now = self.now()
         with self._write() as conn:
-            if conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] >= MAX_TASKS:
+            if (
+                conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"]
+                >= MAX_TASKS
+            ):
                 raise ValidationError(
                     f"Task limit reached ({MAX_TASKS}). Delete some tasks first."
                 )
             cur = conn.execute(
                 "INSERT INTO tasks (text, status, assignee, due, created, completed_at, prev_status) "
-                "VALUES (?, ?, ?, ?, ?, ?, 'todo')",
+                "VALUES (?, ?, ?, ?, ?, ?, 'todo') RETURNING id",
                 (
                     text_v,
                     status_v,
@@ -417,7 +466,8 @@ class TaskService:
                     _iso(now) if status_v == "done" else None,
                 ),
             )
-            task = self._fetch(conn, int(cur.lastrowid))
+            new_id = int(cur.fetchall()[0]["id"])
+            task = self._fetch(conn, new_id)
         logger.info("created task %s (%s)", task.id, task.status)
         return task
 
@@ -510,7 +560,7 @@ class TaskService:
 
     def count(self) -> int:
         with self._read() as conn:
-            return int(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
+            return int(conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"])
 
     # -- update -------------------------------------------------------------
     def update_task(
@@ -708,7 +758,10 @@ class TaskService:
         if not rows:
             return 0, skipped
         with self._write() as conn:
-            room = MAX_TASKS - conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+            room = (
+                MAX_TASKS
+                - conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"]
+            )
             if len(rows) > room:
                 skipped += len(rows) - max(room, 0)
                 rows = rows[: max(room, 0)]
@@ -741,11 +794,12 @@ def configure(
     db_path: Union[str, Path, None] = None,
     *,
     clock: Optional[Callable[[], datetime]] = None,
+    database_url: Optional[str] = None,
 ) -> TaskService:
-    """Replace the shared service (a different database path, or a fake clock in tests)."""
+    """Replace the shared service (a different database, or a fake clock in tests)."""
     global _default
     with _default_lock:
-        _default = TaskService(db_path, clock=clock)
+        _default = TaskService(db_path, clock=clock, database_url=database_url)
         return _default
 
 
