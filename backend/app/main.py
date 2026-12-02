@@ -17,7 +17,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    svc.get_service()  # creates the database file and schema at start-up
+    try:
+        svc.get_service()  # creates the database file and schema at start-up
+    except svc.TaskStorageError:
+        # Don't take the whole app down: requests will return a clear 503 JSON error instead.
+        logging.getLogger("premium_todo").exception("database unavailable at start-up")
     yield
 
 

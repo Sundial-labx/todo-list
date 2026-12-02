@@ -281,6 +281,10 @@ def default_db_path() -> Path:
     env = os.environ.get("TASKS_DB") or os.environ.get("TWIN_TASKS_DB")
     if env:
         return Path(env).expanduser()
+    if os.environ.get("VERCEL"):
+        # Serverless: the deployment bundle is read-only and only /tmp is writable.
+        # NOTE: /tmp is per-instance and ephemeral, so data does not persist here.
+        return Path("/tmp/tasks.db")
     return Path(__file__).resolve().parent.parent / "data" / "tasks.db"
 
 
