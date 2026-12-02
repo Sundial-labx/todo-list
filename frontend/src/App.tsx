@@ -8,7 +8,7 @@ import { OverviewTable } from "./components/OverviewTable";
 import { Schedule } from "./components/Schedule";
 import { StatCards } from "./components/StatCards";
 import { Timeline } from "./components/Timeline";
-import { EmptyState, LoadingSkeleton, Section, Segmented } from "./components/ui";
+import { EmptyState, LoadingSkeleton, Segmented } from "./components/ui";
 import { usePrefs } from "./hooks/usePrefs";
 import { useStats, useTaskActions, useTasks } from "./hooks/useTasks";
 import { useToday } from "./hooks/useToday";
@@ -29,15 +29,24 @@ export default function App() {
   const tasks = tasksQuery.data;
   const stats = statsQuery.data;
 
-  const drill = (statuses: StatusId[], view: View) => setPrefs({ statuses, view });
+  const drill = (statuses: StatusId[], view: View) =>
+    setPrefs({ statuses, view });
 
   let body;
+
   if (tasksQuery.isError) {
     body = (
       <div className="banner" role="alert">
         <WifiSlash size={22} aria-hidden />
-        <span>Your tasks can&apos;t be loaded right now. {tasksQuery.error.message}</span>
-        <button type="button" className="btn" onClick={() => void tasksQuery.refetch()}>
+        <span>
+          Your tasks can&apos;t be loaded right now.{" "}
+          {tasksQuery.error.message}
+        </span>
+        <button
+          type="button"
+          className="btn"
+          onClick={() => void tasksQuery.refetch()}
+        >
           Try again
         </button>
       </div>
@@ -46,28 +55,53 @@ export default function App() {
     body = <LoadingSkeleton />;
   } else if (prefs.tab === "Overview") {
     body = (
-      <div className="stack view-enter">
-        <Section title="Task Overview" count={stats.total} />
-        <StatCards stats={stats} onDrill={drill} />
-        <div className="overview-grid">
-          <OverviewTable
-            tasks={tasks}
-            today={today}
-            query={query}
-            prefs={prefs}
-            setPrefs={setPrefs}
-            onToggle={actions.toggle}
-            onDelete={actions.remove}
-          />
-          <Schedule
-            tasks={tasks}
-            today={today}
-            prefs={prefs}
-            setPrefs={setPrefs}
-            onToggle={actions.toggle}
-            onGoTo={(tab) => setPrefs({ tab })}
-          />
+      <div className="overview-page view-enter">
+        <div className="overview-intro">
+          <div>
+            <span className="overview-intro__eyebrow">
+              WORKSPACE
+            </span>
+            <h1 className="overview-intro__title">
+              Overview
+            </h1>
+            <p className="overview-intro__description">
+              Here's a snapshot of your tasks and what needs your attention.
+            </p>
+          </div>
+
+          <div className="overview-intro__date">
+            {today}
+          </div>
         </div>
+
+        <section className="overview-metrics" aria-label="Task statistics">
+          <StatCards stats={stats} onDrill={drill} />
+        </section>
+
+        <section className="overview-workspace">
+          <div className="overview-workspace__main">
+            <OverviewTable
+              tasks={tasks}
+              today={today}
+              query={query}
+              prefs={prefs}
+              setPrefs={setPrefs}
+              onToggle={actions.toggle}
+              onDelete={actions.remove}
+            />
+          </div>
+
+          <aside className="overview-workspace__side">
+            <Schedule
+              tasks={tasks}
+              today={today}
+              prefs={prefs}
+              setPrefs={setPrefs}
+              onToggle={actions.toggle}
+              onGoTo={(tab) => setPrefs({ tab })}
+            />
+          </aside>
+        </section>
       </div>
     );
   } else if (prefs.tab === "List") {
@@ -85,11 +119,31 @@ export default function App() {
       />
     );
   } else if (prefs.tab === "Board") {
-    body = <Board tasks={tasks} today={today} query={query} onStatus={actions.setStatus} />;
+    body = (
+      <Board
+        tasks={tasks}
+        today={today}
+        query={query}
+        onStatus={actions.setStatus}
+      />
+    );
   } else if (prefs.tab === "Timeline") {
-    body = <Timeline tasks={tasks} today={today} query={query} onToggle={actions.toggle} />;
+    body = (
+      <Timeline
+        tasks={tasks}
+        today={today}
+        query={query}
+        onToggle={actions.toggle}
+      />
+    );
   } else {
-    body = <EmptyState icon={Files} title="No files yet" sub="File attachments aren't supported yet." />;
+    body = (
+      <EmptyState
+        icon={Files}
+        title="No files yet"
+        sub="File attachments aren't supported yet."
+      />
+    );
   }
 
   return (
@@ -108,7 +162,16 @@ export default function App() {
           onQuery={setQuery}
           onCreate={actions.create}
         />
-        <Segmented label="Section" options={TABS} value={prefs.tab} onChange={(tab) => setPrefs({ tab })} />
+
+        <nav className="app-navigation" aria-label="Main navigation">
+          <Segmented
+            label="Section"
+            options={TABS}
+            value={prefs.tab}
+            onChange={(tab) => setPrefs({ tab })}
+          />
+        </nav>
+
         {body}
       </div>
     </main>

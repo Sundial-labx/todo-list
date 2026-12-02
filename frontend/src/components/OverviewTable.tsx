@@ -1,10 +1,24 @@
+
 import { useEffect, useState } from "react";
-import { ArrowsDownUp, FunnelSimple, Trash } from "@phosphor-icons/react";
+import {
+  ArrowsDownUp,
+  ClipboardText,
+  FunnelSimple,
+  Trash,
+} from "@phosphor-icons/react";
+
 import { filterTasks, sortTasks } from "../lib/filter";
 import { SORTS, STATUS_LABEL, STATUS_ORDER, VIEWS } from "../types";
 import type { Prefs, StatusId, Task } from "../types";
-import { Assignee, DueBadge, EmptyState, Popover, Segmented, StatusPill, TaskCheck } from "./ui";
-import { ClipboardText } from "@phosphor-icons/react";
+import {
+  Assignee,
+  DueBadge,
+  EmptyState,
+  Popover,
+  Segmented,
+  StatusPill,
+  TaskCheck,
+} from "./ui";
 
 const PAGE = 8;
 
@@ -18,117 +32,204 @@ interface Props {
   onDelete: (id: number) => void;
 }
 
-export function OverviewTable({ tasks, today, query, prefs, setPrefs, onToggle, onDelete }: Props) {
+export function OverviewTable({
+  tasks,
+  today,
+  query,
+  prefs,
+  setPrefs,
+  onToggle,
+  onDelete,
+}: Props) {
   const [limit, setLimit] = useState(PAGE);
-  // a new filter / sort / search starts from the first page again
-  useEffect(() => setLimit(PAGE), [prefs.view, prefs.sort, prefs.statuses, query]);
 
-  const visible = sortTasks(filterTasks(tasks, { view: prefs.view, query, statuses: prefs.statuses }), prefs.sort);
+  useEffect(() => {
+    setLimit(PAGE);
+  }, [prefs.view, prefs.sort, prefs.statuses, query]);
 
-  const toggleStatus = (s: StatusId) =>
-    setPrefs({ statuses: prefs.statuses.includes(s) ? prefs.statuses.filter((x) => x !== s) : [...prefs.statuses, s] });
+  const visible = sortTasks(
+    filterTasks(tasks, {
+      view: prefs.view,
+      query,
+      statuses: prefs.statuses,
+    }),
+    prefs.sort
+  );
+
+  const displayed = visible.slice(0, limit);
+
+  const toggleStatus = (status: StatusId) => {
+    setPrefs({
+      statuses: prefs.statuses.includes(status)
+        ? prefs.statuses.filter((item) => item !== status)
+        : [...prefs.statuses, status],
+    });
+  };
 
   let empty: [string, string] | null = null;
+
   if (!visible.length) {
-    if (!tasks.length) empty = ["No tasks yet", "Use Add to create your first task."];
-    else if (query || prefs.statuses.length) empty = ["No matching tasks", "Try clearing the search or the status filter."];
-    else if (prefs.view === "Active") empty = ["All caught up!", "Nothing left to do. Nice work."];
-    else empty = ["Nothing completed yet", "Finish a task and it will show up here."];
+    if (!tasks.length) {
+      empty = ["No tasks yet", "Use Add to create your first task."];
+    } else if (query || prefs.statuses.length) {
+      empty = [
+        "No matching tasks",
+        "Try clearing the search or the status filter.",
+      ];
+    } else if (prefs.view === "Active") {
+      empty = ["All caught up!", "Nothing left to do. Nice work."];
+    } else {
+      empty = [
+        "Nothing completed yet",
+        "Finish a task and it will show up here.",
+      ];
+    }
   }
 
   return (
-    <div className="card table">
-      <div className="toolbar">
-        <Segmented label="View" options={VIEWS} value={prefs.view} onChange={(view) => setPrefs({ view })} />
-        <div className="toolbar__right">
-          <Popover label="Filter" icon={FunnelSimple} badge={prefs.statuses.length}>
-            <div role="group" aria-label="Filter by status">
-              {STATUS_ORDER.map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  role="checkbox"
-                  aria-checked={prefs.statuses.includes(s)}
-                  className="pop__item"
-                  onClick={() => toggleStatus(s)}
-                >
-                  <span className="check__box" aria-hidden>
-                    {prefs.statuses.includes(s) && "✓"}
-                  </span>
-                  {STATUS_LABEL[s]}
-                </button>
-              ))}
-            </div>
-            {prefs.statuses.length > 0 && (
-              <div className="pop__foot">
-                <button type="button" className="pop__item" onClick={() => setPrefs({ statuses: [] })}>
-                  Clear filter
-                </button>
+    <section className="overview-table overview-table--editorial">
+      <div className="editorial__header">
+        <div className="editorial__heading">
+          <h2>My tasks</h2>
+          <span className="editorial__total">
+            {visible.length} {visible.length === 1 ? "task" : "tasks"}
+          </span>
+        </div>
+
+        <div className="editorial__toolbar">
+          <Segmented
+            label="View"
+            options={VIEWS}
+            value={prefs.view}
+            onChange={(view) => setPrefs({ view })}
+          />
+
+          <div className="editorial__controls">
+            <Popover
+              label="Filter"
+              icon={FunnelSimple}
+              badge={prefs.statuses.length}
+            >
+              <div role="group" aria-label="Filter by status">
+                {STATUS_ORDER.map((status) => (
+                  <button
+                    key={status}
+                    type="button"
+                    role="checkbox"
+                    aria-checked={prefs.statuses.includes(status)}
+                    className="pop__item"
+                    onClick={() => toggleStatus(status)}
+                  >
+                    <span className="check__box" aria-hidden>
+                      {prefs.statuses.includes(status) && "✓"}
+                    </span>
+                    {STATUS_LABEL[status]}
+                  </button>
+                ))}
               </div>
-            )}
-          </Popover>
-          <Popover label="Sort" icon={ArrowsDownUp}>
-            <div role="radiogroup" aria-label="Sort by">
-              {SORTS.map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  role="radio"
-                  aria-checked={prefs.sort === s}
-                  className="pop__item"
-                  onClick={() => setPrefs({ sort: s })}
-                >
-                  <span className="check__box" aria-hidden>
-                    {prefs.sort === s && "✓"}
-                  </span>
-                  {s}
-                </button>
-              ))}
-            </div>
-          </Popover>
+
+              {prefs.statuses.length > 0 && (
+                <div className="pop__foot">
+                  <button
+                    type="button"
+                    className="pop__item"
+                    onClick={() => setPrefs({ statuses: [] })}
+                  >
+                    Clear filter
+                  </button>
+                </div>
+              )}
+            </Popover>
+
+            <Popover label="Sort" icon={ArrowsDownUp}>
+              <div role="radiogroup" aria-label="Sort by">
+                {SORTS.map((sort) => (
+                  <button
+                    key={sort}
+                    type="button"
+                    role="radio"
+                    aria-checked={prefs.sort === sort}
+                    className="pop__item"
+                    onClick={() => setPrefs({ sort })}
+                  >
+                    <span className="check__box" aria-hidden>
+                      {prefs.sort === sort && "✓"}
+                    </span>
+                    {sort}
+                  </button>
+                ))}
+              </div>
+            </Popover>
+          </div>
         </div>
       </div>
 
-      <div className="row row--head" aria-hidden>
-        {["Task name", "Status", "Assignee", "Due date", ""].map((h, i) => (
-          <div key={i} className="th">
-            {h}
-          </div>
-        ))}
-      </div>
+      <div className="editorial__divider" />
 
       {empty ? (
-        <EmptyState icon={ClipboardText} title={empty[0]} sub={empty[1]} />
+        <EmptyState
+          icon={ClipboardText}
+          title={empty[0]}
+          sub={empty[1]}
+        />
       ) : (
         <>
-          {visible.slice(0, limit).map((t) => (
-            <div key={t.id} className="row">
-              <TaskCheck checked={t.done} label={t.text} onChange={(done) => onToggle(t.id, done)} />
-              <div>
-                <StatusPill status={t.status} />
-              </div>
-              <Assignee name={t.assignee} />
-              <DueBadge task={t} today={today} />
+          <div className="editorial__rows">
+            {displayed.map((task) => (
+              <article key={task.id} className="editorial-task">
+                <div className="editorial-task__main">
+                  <div className="editorial-task__top">
+                    <div className="editorial-task__title">
+                      <TaskCheck
+                        checked={task.done}
+                        label={task.text}
+                        onChange={(done) => onToggle(task.id, done)}
+                      />
+                    </div>
+
+                    <div className="editorial-task__status">
+                      <StatusPill status={task.status} />
+                    </div>
+
+                    <button
+                      type="button"
+                      className="icon-btn icon-btn--danger editorial-task__delete"
+                      title="Delete task"
+                      aria-label={`Delete task: ${task.text}`}
+                      onClick={() => onDelete(task.id)}
+                    >
+                      <Trash size={17} />
+                    </button>
+                  </div>
+
+                  <div className="editorial-task__meta">
+                    <Assignee name={task.assignee} />
+                    <span className="editorial-task__meta-divider" />
+                    <DueBadge task={task} today={today} />
+                  </div>
+                </div>
+              </article>
+            ))}
+          </div>
+
+          <div className="editorial__footer">
+            <span>
+              Showing {displayed.length} of {visible.length} tasks
+            </span>
+
+            {visible.length > limit && (
               <button
                 type="button"
-                className="icon-btn icon-btn--danger"
-                title="Delete task"
-                aria-label={`Delete task: ${t.text}`}
-                onClick={() => onDelete(t.id)}
+                className="editorial__more"
+                onClick={() => setLimit((current) => current + PAGE)}
               >
-                <Trash size={18} />
+                Show more
+                <span aria-hidden>→</span>
               </button>
-            </div>
-          ))}
-          {visible.length > limit && (
-            <div className="more">
-              <button type="button" className="btn" onClick={() => setLimit((l) => l + PAGE)}>
-                Show more ({visible.length - limit} hidden)
-              </button>
-            </div>
-          )}
+            )}
+          </div>
         </>
       )}
-    </div>
+    </section>
   );
 }
