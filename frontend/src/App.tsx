@@ -14,8 +14,10 @@ import { useStats, useTaskActions, useTasks } from "./hooks/useTasks";
 import { useToday } from "./hooks/useToday";
 import { TABS } from "./types";
 import type { StatusId, View } from "./types";
+import { Auth } from "./components/Auth";
+import "./styles/auth.css";
 
-export default function App() {
+function Workspace() {
   const today = useToday();
   const [prefs, setPrefs] = usePrefs();
   const [showSearch, setShowSearch] = useState(false);
@@ -176,4 +178,17 @@ export default function App() {
       </div>
     </main>
   );
+}
+export default function App() {
+  const [showWorkspace, setShowWorkspace] = useState(false);
+
+  if (!showWorkspace) {
+    return (
+      <Auth
+        onContinue={() => setShowWorkspace(true)}
+      />
+    );
+  }
+
+  return <Workspace />;
 }
