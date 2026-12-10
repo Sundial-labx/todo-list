@@ -1,4 +1,3 @@
-
 import { useEffect, useState } from "react";
 import {
   ArrowsDownUp,
@@ -9,16 +8,15 @@ import {
 
 import { filterTasks, sortTasks } from "../lib/filter";
 import { SORTS, STATUS_LABEL, STATUS_ORDER, VIEWS } from "../types";
-import type { Prefs, StatusId, Task } from "../types";
+import type { Prefs, StatusId, Task, TaskPatch } from "../types";
 import {
   Assignee,
-  DueBadge,
   EmptyState,
   Popover,
   Segmented,
   StatusPill,
-  TaskCheck,
 } from "./ui";
+import { EditableTitle, InlineDate } from "./InlineEdit";
 
 const PAGE = 8;
 
@@ -30,6 +28,7 @@ interface Props {
   setPrefs: (patch: Partial<Prefs>) => void;
   onToggle: (id: number, done: boolean) => void;
   onDelete: (id: number) => void;
+  onUpdate: (id: number, patch: TaskPatch) => void;
 }
 
 export function OverviewTable({
@@ -40,6 +39,7 @@ export function OverviewTable({
   setPrefs,
   onToggle,
   onDelete,
+  onUpdate,
 }: Props) {
   const [limit, setLimit] = useState(PAGE);
 
@@ -180,10 +180,10 @@ export function OverviewTable({
                 <div className="editorial-task__main">
                   <div className="editorial-task__top">
                     <div className="editorial-task__title">
-                      <TaskCheck
-                        checked={task.done}
-                        label={task.text}
-                        onChange={(done) => onToggle(task.id, done)}
+                      <EditableTitle
+                        task={task}
+                        onToggle={onToggle}
+                        onRename={(id, text) => onUpdate(id, { text })}
                       />
                     </div>
 
@@ -205,7 +205,11 @@ export function OverviewTable({
                   <div className="editorial-task__meta">
                     <Assignee name={task.assignee} />
                     <span className="editorial-task__meta-divider" />
-                    <DueBadge task={task} today={today} />
+                    <InlineDate
+                      task={task}
+                      today={today}
+                      onChange={(id, due) => onUpdate(id, { due })}
+                    />
                   </div>
                 </div>
               </article>
