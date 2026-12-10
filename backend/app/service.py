@@ -1,119 +1,87 @@
+"""Task persistence, scoped to the signed-in user.
+
+Every public operation takes the authenticated user's id (an int from ``users.id``) as its first
+argument, and every query filters on it, so one user can never read or change another's rows.
+The tables are created by the migrations in ``database.py``; nothing here creates schema.
+"""
+
 from __future__ import annotations
 
 import logging
-import os
-import re
-import sqlite3
-import threading
-from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from pathlib import Path
-from typing import (
-    Any,
-    Callable,
-    Dict,
-    Iterable,
-    Iterator,
-    List,
-    Mapping,
-    Optional,
-    Sequence,
-    Tuple,
-    Union,
+from typing import Any, Iterable, Mapping, Optional, Union
+
+from .database import Database
+from .errors import (
+    NotFoundError,
+    StorageError,
+    TaskError,
+    TaskNotFoundError,
+    TaskStorageError,
+    ValidationError,
 )
+from .util import iso, parse_dt, squash
 
 logger = logging.getLogger("premium_todo.service")
 
 __all__ = [
-    "MAX_TEXT",
     "MAX_ASSIGNEE",
-    "MAX_TASKS",
+    "MAX_ID",
+    "MAX_TEXT",
+    "NotFound",
     "STATUS_LABELS",
-    "STATUS_ORDER",
-    "SORT_KEYS",
     "Task",
-    "TaskService",
     "TaskError",
-    "ValidationError",
     "TaskNotFoundError",
+    "TaskService",
     "TaskStorageError",
-    "configure",
-    "get_service",
-    "create_task",
-    "get_task",
-    "list_tasks",
-    "update_task",
-    "delete_task",
-    "set_status",
-    "toggle_done",
-    "clear_completed",
-    "clear_all",
-    "get_stats",
-    "import_tasks",
+    "ValidationError",
 ]
 
-# ---------------------------------------------------------------------------
-# Constants (same limits and statuses as the Tasks page)
-# ---------------------------------------------------------------------------
-MAX_TEXT = 200
-MAX_ASSIGNEE = 40
-MAX_TASKS = 5000
-WEEK = 7
-MAX_LIST_LIMIT = 1000
+#: short alias used by routes.py
+NotFound = NotFoundError
 
-STATUS_LABELS: Dict[str, str] = {
+MAX_TEXT = 200
+MAX_ID = 2**63 - 1
+MAX_ASSIGNEE = 40
+MAX_TASKS_PER_USER = 5000
+MAX_LIST_LIMIT = 1000
+STATUS_LABELS = {
     "todo": "To do",
     "in_progress": "In Progress",
     "in_review": "In Review",
     "done": "Done",
 }
-STATUS_ORDER: Tuple[str, ...] = tuple(STATUS_LABELS)
-
-# Sort names accepted by list_tasks (the page's labels work too, case-insensitively).
-SORT_KEYS: Tuple[str, ...] = ("newest", "due", "name", "status")
-_SORT_ALIASES = {
-    "newest": "newest",
-    "due": "due",
-    "due date": "due",
-    "name": "name",
-    "status": "status",
-}
-
+STATUS_ORDER = tuple(STATUS_LABELS)
+SORT_KEYS = ("newest", "due", "name", "status")
 _UNSET: Any = object()
-_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _STATUS_LOOKUP = {
-    **{sid: sid for sid in STATUS_LABELS},
-    **{label.lower(): sid for sid, label in STATUS_LABELS.items()},
-    **{label.lower().replace(" ", "_"): sid for sid, label in STATUS_LABELS.items()},
+    **{key: key for key in STATUS_LABELS},
+    **{value.lower(): key for key, value in STATUS_LABELS.items()},
+    **{value.lower().replace(" ", "_"): key for key, value in STATUS_LABELS.items()},
+}
+_ORDER_SQL = {
+    "newest": "created DESC, id DESC",
+    "due": "due IS NULL, due ASC, id DESC",
+    "name": "id ASC",  # re-sorted case-insensitively in Python
+    "status": (
+        "CASE status "
+        + " ".join(
+            f"WHEN '{status}' THEN {index}" for index, status in enumerate(STATUS_ORDER)
+        )
+        + " END ASC, id DESC"
+    ),
 }
 
 
 # ---------------------------------------------------------------------------
-# Errors
-# ---------------------------------------------------------------------------
-class TaskError(Exception):
-    """Base class for task service errors."""
-
-
-class ValidationError(TaskError, ValueError):
-    """The input is not a valid task, field or id."""
-
-
-class TaskNotFoundError(TaskError, LookupError):
-    """No task has that id."""
-
-
-class TaskStorageError(TaskError):
-    """The database could not be read or written."""
-
-
-# ---------------------------------------------------------------------------
-# Model
+# Task object
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class Task:
     id: int
+    user_id: int
     text: str
     status: str
     assignee: str
@@ -121,6 +89,7 @@ class Task:
     created: datetime
     completed_at: Optional[datetime]
     prev_status: str
+    list_id: Optional[int] = None
 
     @property
     def done(self) -> bool:
@@ -130,8 +99,7 @@ class Task:
     def status_label(self) -> str:
         return STATUS_LABELS[self.status]
 
-    def to_view_dict(self) -> Dict[str, Any]:
-        """The dict shape ``views/tasks.py`` already renders (date / datetime objects)."""
+    def to_view_dict(self) -> dict:
         return {
             "id": self.id,
             "text": self.text,
@@ -142,10 +110,10 @@ class Task:
             "created": self.created,
             "completed_at": self.completed_at,
             "prev_status": self.prev_status,
+            "list_id": self.list_id,
         }
 
-    def to_dict(self) -> Dict[str, Any]:
-        """JSON-safe dict for the agent: dates as ISO strings, plus the readable status."""
+    def to_dict(self) -> dict:
         return {
             "id": self.id,
             "text": self.text,
@@ -160,51 +128,59 @@ class Task:
                 if self.completed_at
                 else None
             ),
+            "prev_status": self.prev_status,
+            "list_id": self.list_id,
         }
 
 
 # ---------------------------------------------------------------------------
-# Validation helpers (pure)
+# Validation
 # ---------------------------------------------------------------------------
-def _squash(raw: str, limit: Optional[int] = None) -> str:
-    text = " ".join(_CONTROL_CHARS.sub("", raw).split())
-    return text[:limit] if limit is not None else text
+def validate_user_id(raw: Any) -> int:
+    """The authenticated user's id. Must come from the session, never from client input."""
+    if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= MAX_ID:
+        raise ValidationError("Invalid authenticated user.")
+    return raw
+
+
+def validate_id(raw: Any, what: str = "Task") -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= MAX_ID:
+        raise ValidationError(f"{what} id must be a positive integer.")
+    return raw
 
 
 def validate_text(raw: Any) -> str:
     if not isinstance(raw, str):
-        raise ValidationError("Task text must be a string.")
-    text = _squash(raw)
-    if not text:
-        raise ValidationError("Task text cannot be empty.")
-    if len(text) > MAX_TEXT:
-        raise ValidationError(
-            f"Task text is too long ({len(text)} characters; maximum {MAX_TEXT})."
-        )
-    return text
+        raise ValidationError("Task text must be a string.", field="text")
+    value = squash(raw)
+    if not value:
+        raise ValidationError("Task text cannot be empty.", field="text")
+    if len(value) > MAX_TEXT:
+        raise ValidationError(f"Task text exceeds {MAX_TEXT} characters.", field="text")
+    return value
 
 
 def validate_assignee(raw: Any) -> str:
     if raw is None:
         return ""
     if not isinstance(raw, str):
-        raise ValidationError("Assignee must be a string.")
-    text = _squash(raw)
-    if len(text) > MAX_ASSIGNEE:
+        raise ValidationError("Assignee must be a string.", field="assignee")
+    value = squash(raw)
+    if len(value) > MAX_ASSIGNEE:
         raise ValidationError(
-            f"Assignee is too long ({len(text)} characters; maximum {MAX_ASSIGNEE})."
+            f"Assignee exceeds {MAX_ASSIGNEE} characters.", field="assignee"
         )
-    return text
+    return value
 
 
 def validate_status(raw: Any) -> str:
     if isinstance(raw, str):
         key = " ".join(raw.strip().lower().split())
-        found = _STATUS_LOOKUP.get(key) or _STATUS_LOOKUP.get(key.replace(" ", "_"))
-        if found:
-            return found
+        result = _STATUS_LOOKUP.get(key) or _STATUS_LOOKUP.get(key.replace(" ", "_"))
+        if result:
+            return result
     raise ValidationError(
-        f"Unknown status {raw!r}. Use one of: {', '.join(STATUS_ORDER)}."
+        f"Unknown status. Use one of: {', '.join(STATUS_ORDER)}.", field="status"
     )
 
 
@@ -220,238 +196,137 @@ def validate_due(raw: Any) -> Optional[date]:
             return date.fromisoformat(raw.strip()[:10])
         except ValueError:
             pass
-    raise ValidationError("Due date must be a date or an ISO string (YYYY-MM-DD).")
-
-
-def validate_id(raw: Any) -> int:
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
-        raise ValidationError("Task id must be a positive integer.")
-    return raw
-
-
-def _parse_dt(value: Any) -> Optional[datetime]:
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=None)
-    if isinstance(value, str):
-        try:
-            return datetime.fromisoformat(value).replace(tzinfo=None)
-        except ValueError:
-            return None
-    return None
-
-
-def _iso(dt: Optional[datetime]) -> Optional[str]:
-    return dt.replace(microsecond=0).isoformat() if dt else None
+    raise ValidationError("Due date must be an ISO date (YYYY-MM-DD).", field="due")
 
 
 # ---------------------------------------------------------------------------
 # Service
 # ---------------------------------------------------------------------------
-_SCHEMA = f"""
-CREATE TABLE IF NOT EXISTS tasks (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    text         TEXT NOT NULL CHECK (length(text) BETWEEN 1 AND {MAX_TEXT}),
-    status       TEXT NOT NULL DEFAULT 'todo'
-                 CHECK (status IN ({", ".join(repr(s) for s in STATUS_ORDER)})),
-    assignee     TEXT NOT NULL DEFAULT '',
-    due          TEXT,
-    created      TEXT NOT NULL,
-    completed_at TEXT,
-    prev_status  TEXT NOT NULL DEFAULT 'todo'
-);
-CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status);
-CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks (due);
-"""
-
-_ORDER_SQL = {
-    "newest": "created DESC, id DESC",
-    "due": "due IS NULL, due ASC, id DESC",
-    "name": "id ASC",  # re-sorted in Python: SQLite NOCASE only folds ASCII
-    "status": (
-        "CASE status "
-        + " ".join(f"WHEN '{s}' THEN {i}" for i, s in enumerate(STATUS_ORDER))
-        + " END ASC, id DESC"
-    ),
-}
-
-StatusArg = Union[str, Iterable[str], None]
-
-
-def default_db_path() -> Path:
-    env = os.environ.get("TASKS_DB") or os.environ.get("TWIN_TASKS_DB")
-    if env:
-        return Path(env).expanduser()
-    return Path(__file__).resolve().parent.parent / "data" / "tasks.db"
-
-
 class TaskService:
-    """CRUD and queries over the task table. Safe to use from several threads."""
+    def __init__(self, db: Database) -> None:
+        self._db = db
 
-    def __init__(
-        self,
-        db_path: Union[str, Path, None] = None,
-        *,
-        clock: Optional[Callable[[], datetime]] = None,
-    ) -> None:
-        self.db_path = Path(db_path) if db_path is not None else default_db_path()
-        self._clock = clock or datetime.now
-        self._lock = threading.RLock()
-        try:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise TaskStorageError(
-                f"Cannot create the data folder {self.db_path.parent}: {exc}"
-            ) from exc
-        with self._read():
-            pass  # creates the file and the schema now, so problems surface at start-up
-
-    # -- plumbing -----------------------------------------------------------
     def now(self) -> datetime:
-        return self._clock().replace(tzinfo=None, microsecond=0)
+        return self._db.now()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.Error:  # e.g. network drives; the default journal still works
-            pass
-        conn.executescript(_SCHEMA)
-        return conn
-
-    @contextmanager
-    def _read(self) -> Iterator[sqlite3.Connection]:
-        try:
-            with closing(self._connect()) as conn:
-                yield conn
-        except sqlite3.Error as exc:
-            logger.exception("task database read failed")
-            raise TaskStorageError("The task database could not be read.") from exc
-
-    @contextmanager
-    def _write(self) -> Iterator[sqlite3.Connection]:
-        """One atomic transaction; rolled back on any error."""
-        with self._lock:
-            try:
-                conn = self._connect()
-            except sqlite3.Error as exc:
-                logger.exception("task database unavailable")
-                raise TaskStorageError(
-                    "The task database could not be opened."
-                ) from exc
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                yield conn
-                conn.execute("COMMIT")
-            except sqlite3.Error as exc:
-                self._rollback(conn)
-                logger.exception("task database write failed")
-                raise TaskStorageError(
-                    "The task database could not be updated."
-                ) from exc
-            except BaseException:
-                self._rollback(conn)
-                raise
-            finally:
-                conn.close()
-
+    # -- helpers ----------------------------------------------------------------
     @staticmethod
-    def _rollback(conn: sqlite3.Connection) -> None:
+    def _to_task(row: Any) -> Task:
+        due_raw = row["due"]
         try:
-            conn.execute("ROLLBACK")
-        except sqlite3.Error:
-            pass
-
-    @staticmethod
-    def _to_task(row: sqlite3.Row) -> Task:
-        created = _parse_dt(row["created"]) or datetime.now().replace(microsecond=0)
+            due = validate_due(due_raw) if due_raw else None
+        except ValidationError:
+            due = None  # a bad value in an old row must not take a request down
+        list_id = row["list_id"]
         return Task(
-            id=row["id"],
+            id=int(row["id"]),
+            user_id=int(row["user_id"]),
             text=row["text"],
             status=row["status"],
             assignee=row["assignee"],
-            due=validate_due(row["due"]) if row["due"] else None,
-            created=created,
-            completed_at=_parse_dt(row["completed_at"]),
+            due=due,
+            created=parse_dt(row["created"]) or datetime.min,
+            completed_at=parse_dt(row["completed_at"]),
             prev_status=row["prev_status"],
+            list_id=int(list_id) if list_id is not None else None,
         )
 
-    def _fetch(self, conn: sqlite3.Connection, task_id: int) -> Task:
-        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    @staticmethod
+    def _fetch(conn: Any, user_id: int, task_id: int) -> Task:
+        row = conn.execute(
+            "SELECT * FROM tasks WHERE user_id = ? AND id = ?", (user_id, task_id)
+        ).fetchone()
         if row is None:
-            raise TaskNotFoundError(f"No task with id {task_id}.")
-        return self._to_task(row)
+            # Same answer for "does not exist" and "belongs to someone else".
+            raise NotFoundError("Task not found.")
+        return TaskService._to_task(row)
 
-    # -- create -------------------------------------------------------------
+    @staticmethod
+    def _check_list(conn: Any, user_id: int, list_id: int) -> None:
+        row = conn.execute(
+            "SELECT id FROM lists WHERE id = ? AND user_id = ?", (list_id, user_id)
+        ).fetchone()
+        if row is None:
+            raise NotFoundError("List not found.")
+
+    def _status_columns(self, current: Task, status: str) -> dict:
+        if status == "done":
+            return {
+                "status": "done",
+                "prev_status": current.status,
+                "completed_at": iso(self.now()),
+            }
+        return {"status": status, "completed_at": None}
+
+    # -- create / read -----------------------------------------------------------
     def create_task(
         self,
+        user_id: int,
         text: str,
         *,
         assignee: Optional[str] = "",
         due: Any = None,
         status: str = "todo",
+        list_id: Optional[int] = None,
     ) -> Task:
-        text_v = validate_text(text)
-        assignee_v = validate_assignee(assignee)
-        due_v = validate_due(due)
-        status_v = validate_status(status)
+        owner = validate_user_id(user_id)
+        text_value = validate_text(text)
+        assignee_value = validate_assignee(assignee)
+        due_value = validate_due(due)
+        status_value = validate_status(status)
+        list_value = validate_id(list_id, "List") if list_id is not None else None
         now = self.now()
-        with self._write() as conn:
-            if conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] >= MAX_TASKS:
-                raise ValidationError(
-                    f"Task limit reached ({MAX_TASKS}). Delete some tasks first."
-                )
-            cur = conn.execute(
-                "INSERT INTO tasks (text, status, assignee, due, created, completed_at, prev_status) "
-                "VALUES (?, ?, ?, ?, ?, ?, 'todo')",
+        with self._db.write() as conn:
+            if list_value is not None:
+                self._check_list(conn, owner, list_value)
+            count = conn.execute(
+                "SELECT COUNT(*) AS n FROM tasks WHERE user_id = ?", (owner,)
+            ).fetchone()["n"]
+            if count >= MAX_TASKS_PER_USER:
+                raise ValidationError("Task limit reached for this account.")
+            row = conn.execute(
+                "INSERT INTO tasks (user_id, list_id, text, status, assignee, due, "
+                "created, completed_at, prev_status) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'todo') RETURNING id",
                 (
-                    text_v,
-                    status_v,
-                    assignee_v,
-                    due_v.isoformat() if due_v else None,
-                    _iso(now),
-                    _iso(now) if status_v == "done" else None,
+                    owner,
+                    list_value,
+                    text_value,
+                    status_value,
+                    assignee_value,
+                    due_value.isoformat() if due_value else None,
+                    iso(now),
+                    iso(now) if status_value == "done" else None,
                 ),
-            )
-            task = self._fetch(conn, int(cur.lastrowid))
-        logger.info("created task %s (%s)", task.id, task.status)
-        return task
+            ).fetchone()
+            return self._fetch(conn, owner, int(row["id"]))
 
-    # -- read ---------------------------------------------------------------
-    def get_task(self, task_id: int) -> Task:
-        task_id = validate_id(task_id)
-        with self._read() as conn:
-            return self._fetch(conn, task_id)
+    def get_task(self, user_id: int, task_id: int) -> Task:
+        owner, tid = validate_user_id(user_id), validate_id(task_id)
+        with self._db.read() as conn:
+            return self._fetch(conn, owner, tid)
 
     def list_tasks(
         self,
+        user_id: int,
         *,
-        status: StatusArg = None,
+        status: Optional[Union[str, Iterable[str]]] = None,
         done: Optional[bool] = None,
         query: str = "",
         assignee: Optional[str] = None,
         overdue: bool = False,
         due_from: Any = None,
         due_to: Any = None,
+        list_id: Optional[int] = None,
         sort: str = "newest",
         limit: Optional[int] = None,
         today: Optional[date] = None,
-    ) -> List[Task]:
-        """Filtered, sorted tasks. Every filter is optional and filters combine with AND.
-
-        status    one status or several (ids or labels)
-        done      True = only done, False = only open
-        query     case-insensitive match on the task text or the assignee
-        assignee  exact (case-insensitive) assignee
-        overdue   open tasks whose due date is before today
-        due_from / due_to   inclusive due-date range
-        sort      newest | due | name | status
-        limit     maximum number of tasks returned
-        """
-        sort_key = _SORT_ALIASES.get(str(sort).strip().lower())
-        if sort_key is None:
+    ) -> "list[Task]":
+        owner = validate_user_id(user_id)
+        sort_key = sort.strip().lower() if isinstance(sort, str) else ""
+        if sort_key not in _ORDER_SQL:
             raise ValidationError(
-                f"Unknown sort {sort!r}. Use one of: {', '.join(SORT_KEYS)}."
+                f"Unknown sort. Use one of: {', '.join(SORT_KEYS)}.", field="sort"
             )
         if limit is not None:
             if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
@@ -460,39 +335,43 @@ class TaskService:
         if not isinstance(query, str):
             raise ValidationError("query must be a string.")
 
-        where: List[str] = []
-        params: List[Any] = []
+        clauses = ["user_id = ?"]
+        params: "list[Any]" = [owner]
+        if list_id is not None:
+            clauses.append("list_id = ?")
+            params.append(validate_id(list_id, "List"))
         if status is not None:
             raw = [status] if isinstance(status, str) else list(status)
-            statuses = sorted({validate_status(s) for s in raw})
+            statuses = sorted({validate_status(value) for value in raw})
             if statuses:
-                where.append(f"status IN ({', '.join('?' * len(statuses))})")
-                params += statuses
+                clauses.append(f"status IN ({', '.join('?' for _ in statuses)})")
+                params.extend(statuses)
         if done is not None:
-            where.append("status = 'done'" if done else "status != 'done'")
+            if not isinstance(done, bool):
+                raise ValidationError("done must be a boolean.")
+            clauses.append("status = ?" if done else "status != ?")
+            params.append("done")
         if overdue:
-            where.append("status != 'done' AND due IS NOT NULL AND due < ?")
+            clauses.append("status != 'done' AND due IS NOT NULL AND due < ?")
             params.append((today or self.now().date()).isoformat())
         start, end = validate_due(due_from), validate_due(due_to)
         if start:
-            where.append("due IS NOT NULL AND due >= ?")
+            clauses.append("due IS NOT NULL AND due >= ?")
             params.append(start.isoformat())
         if end:
-            where.append("due IS NOT NULL AND due <= ?")
+            clauses.append("due IS NOT NULL AND due <= ?")
             params.append(end.isoformat())
 
-        sql = "SELECT * FROM tasks"
-        if where:
-            sql += " WHERE " + " AND ".join(where)
-        sql += f" ORDER BY {_ORDER_SQL[sort_key]}"
-        with self._read() as conn:
-            tasks = [self._to_task(r) for r in conn.execute(sql, params)]
+        sql = (
+            f"SELECT * FROM tasks WHERE {' AND '.join(clauses)} "
+            f"ORDER BY {_ORDER_SQL[sort_key]}"
+        )
+        with self._db.read() as conn:
+            tasks = [self._to_task(r) for r in conn.execute(sql, params).fetchall()]
 
         if sort_key == "name":
             tasks.sort(key=lambda t: (t.text.casefold(), t.id))
-
-        # Text filters run in Python so matching is correct for non-ASCII text too.
-        needle = _squash(query).casefold()
+        needle = squash(query).casefold()
         if needle:
             tasks = [
                 t
@@ -500,27 +379,32 @@ class TaskService:
                 if needle in t.text.casefold() or needle in t.assignee.casefold()
             ]
         if assignee is not None:
-            who = validate_assignee(assignee).casefold()
-            tasks = [t for t in tasks if t.assignee.casefold() == who]
+            target = validate_assignee(assignee).casefold()
+            tasks = [t for t in tasks if t.assignee.casefold() == target]
         return tasks[:limit] if limit else tasks
 
-    def count(self) -> int:
-        with self._read() as conn:
-            return int(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
+    def count(self, user_id: int) -> int:
+        owner = validate_user_id(user_id)
+        with self._db.read() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM tasks WHERE user_id = ?", (owner,)
+            ).fetchone()
+            return int(row["n"])
 
-    # -- update -------------------------------------------------------------
+    # -- update ------------------------------------------------------------------
     def update_task(
         self,
+        user_id: int,
         task_id: int,
         *,
         text: Any = _UNSET,
         assignee: Any = _UNSET,
         due: Any = _UNSET,
         status: Any = _UNSET,
+        list_id: Any = _UNSET,
     ) -> Task:
-        """Change only the fields you pass. ``due=None`` clears the due date."""
-        task_id = validate_id(task_id)
-        changes: Dict[str, Any] = {}
+        owner, tid = validate_user_id(user_id), validate_id(task_id)
+        changes: dict = {}
         if text is not _UNSET:
             changes["text"] = validate_text(text)
         if assignee is not _UNSET:
@@ -528,99 +412,88 @@ class TaskService:
         if due is not _UNSET:
             parsed = validate_due(due)
             changes["due"] = parsed.isoformat() if parsed else None
+        new_list: Optional[int] = None
+        if list_id is not _UNSET:
+            new_list = validate_id(list_id, "List") if list_id is not None else None
+            changes["list_id"] = new_list
         new_status = validate_status(status) if status is not _UNSET else None
         if not changes and new_status is None:
-            raise ValidationError(
-                "Nothing to update: pass text, assignee, due or status."
-            )
-
-        with self._write() as conn:
-            current = self._fetch(conn, task_id)
+            raise ValidationError("No task fields were supplied for update.")
+        with self._db.write() as conn:
+            current = self._fetch(conn, owner, tid)
+            if new_list is not None:
+                self._check_list(conn, owner, new_list)
             if new_status is not None and new_status != current.status:
                 changes.update(self._status_columns(current, new_status))
             if changes:
-                cols = ", ".join(
-                    f"{c} = ?" for c in changes
-                )  # column names are our own constants
+                assignments = ", ".join(f"{column} = ?" for column in changes)
                 conn.execute(
-                    f"UPDATE tasks SET {cols} WHERE id = ?",
-                    [*changes.values(), task_id],
+                    f"UPDATE tasks SET {assignments} WHERE user_id = ? AND id = ?",
+                    [*changes.values(), owner, tid],
                 )
-            task = self._fetch(conn, task_id)
-        logger.info("updated task %s (%s)", task_id, ", ".join(changes) or "no change")
-        return task
+            return self._fetch(conn, owner, tid)
 
-    def _status_columns(self, current: Task, new_status: str) -> Dict[str, Any]:
-        """Columns to change when a status changes, keeping done / completed_at consistent."""
-        if new_status == "done":
-            return {
-                "status": "done",
-                "prev_status": current.status,
-                "completed_at": _iso(self.now()),
-            }
-        return {"status": new_status, "completed_at": None}
+    def set_status(self, user_id: int, task_id: int, status: str) -> Task:
+        return self.update_task(user_id, task_id, status=status)
 
-    def set_status(self, task_id: int, status: str) -> Task:
-        return self.update_task(task_id, status=status)
-
-    def toggle_done(self, task_id: int, done: Optional[bool] = None) -> Task:
-        """Tick -> done; untick -> back to the status the task had before it was done.
-
-        ``done=None`` flips the current state; ``True`` / ``False`` set it explicitly.
-        """
-        task_id = validate_id(task_id)
-        with self._write() as conn:
-            current = self._fetch(conn, task_id)
-            target = (not current.done) if done is None else bool(done)
+    def toggle_done(
+        self, user_id: int, task_id: int, done: Optional[bool] = None
+    ) -> Task:
+        owner, tid = validate_user_id(user_id), validate_id(task_id)
+        if done is not None and not isinstance(done, bool):
+            raise ValidationError("done must be a boolean or None.")
+        with self._db.write() as conn:
+            current = self._fetch(conn, owner, tid)
+            target = (not current.done) if done is None else done
             if target == current.done:
                 return current
-            new_status = (
+            status = (
                 "done"
                 if target
                 else (current.prev_status if current.prev_status != "done" else "todo")
             )
-            cols = self._status_columns(current, new_status)
+            changes = self._status_columns(current, status)
+            assignments = ", ".join(f"{column} = ?" for column in changes)
             conn.execute(
-                f"UPDATE tasks SET {', '.join(f'{c} = ?' for c in cols)} WHERE id = ?",
-                [*cols.values(), task_id],
+                f"UPDATE tasks SET {assignments} WHERE user_id = ? AND id = ?",
+                [*changes.values(), owner, tid],
             )
-            return self._fetch(conn, task_id)
+            return self._fetch(conn, owner, tid)
 
-    # -- delete -------------------------------------------------------------
-    def delete_task(self, task_id: int) -> Task:
-        """Delete exactly one task and return it. Unknown id -> ``TaskNotFoundError``."""
-        task_id = validate_id(task_id)
-        with self._write() as conn:
-            task = self._fetch(conn, task_id)
-            conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
-        logger.info("deleted task %s", task_id)
-        return task
+    # -- delete ------------------------------------------------------------------
+    def delete_task(self, user_id: int, task_id: int) -> Task:
+        owner, tid = validate_user_id(user_id), validate_id(task_id)
+        with self._db.write() as conn:
+            task = self._fetch(conn, owner, tid)
+            conn.execute("DELETE FROM tasks WHERE user_id = ? AND id = ?", (owner, tid))
+            return task
 
-    def clear_completed(self) -> int:
-        with self._write() as conn:
-            removed = conn.execute("DELETE FROM tasks WHERE status = 'done'").rowcount
-        logger.info("cleared %s completed tasks", removed)
-        return removed
+    def clear_completed(self, user_id: int) -> int:
+        owner = validate_user_id(user_id)
+        with self._db.write() as conn:
+            cur = conn.execute(
+                "DELETE FROM tasks WHERE user_id = ? AND status = 'done'", (owner,)
+            )
+            return max(0, int(getattr(cur, "rowcount", 0) or 0))
 
-    def clear_all(self) -> int:
-        with self._write() as conn:
-            removed = conn.execute("DELETE FROM tasks").rowcount
-        logger.info("cleared all tasks (%s)", removed)
-        return removed
+    def clear_all(self, user_id: int) -> int:
+        owner = validate_user_id(user_id)
+        with self._db.write() as conn:
+            cur = conn.execute("DELETE FROM tasks WHERE user_id = ?", (owner,))
+            return max(0, int(getattr(cur, "rowcount", 0) or 0))
 
-    # -- stats --------------------------------------------------------------
-    def get_stats(self, now: Optional[datetime] = None) -> Dict[str, int]:
-        """Counts for the summary cards, derived from the stored tasks.
-
-        ``now`` lets the API evaluate "today" in the visitor's timezone.
-        """
-        tasks = self.list_tasks()
-        now = now or self.now()
-        today = now.date()
-        week_ago, week_ahead = now - timedelta(days=WEEK), today + timedelta(days=WEEK)
-        by_status = {s: 0 for s in STATUS_ORDER}
-        for t in tasks:
-            by_status[t.status] += 1
+    # -- stats -------------------------------------------------------------------
+    def get_stats(
+        self, user_id: int, now: Optional[datetime] = None
+    ) -> "dict[str, int]":
+        owner = validate_user_id(user_id)
+        tasks = self.list_tasks(owner)
+        current = now or self.now()
+        today = current.date()
+        week_ago, week_ahead = current - timedelta(days=7), today + timedelta(days=7)
+        by_status = {status: 0 for status in STATUS_ORDER}
+        for task in tasks:
+            by_status[task.status] += 1
         total = len(tasks)
         completed = by_status["done"]
         return {
@@ -647,145 +520,70 @@ class TaskService:
             ),
         }
 
-    # -- migration ----------------------------------------------------------
-    def import_tasks(self, items: Iterable[Mapping[str, Any]]) -> Tuple[int, int]:
-        """Bulk-insert task dicts (e.g. the old ``st.session_state`` list). Returns (imported, skipped).
-
-        Lenient on purpose: over-long text is trimmed, ``done`` wins over ``status``
-        (the old page only set ``done``), and unusable records are skipped. New ids are
-        assigned; created / completed times are preserved when present.
-        """
-        rows: List[Tuple[Any, ...]] = []
+    # -- import ------------------------------------------------------------------
+    def import_tasks(
+        self, user_id: int, items: Iterable[Mapping[str, Any]]
+    ) -> "tuple[int, int]":
+        """Import legacy task dictionaries into the signed-in user's account (no list)."""
+        owner = validate_user_id(user_id)
+        rows: "list[tuple]" = []
         skipped = 0
         for item in items:
             if not isinstance(item, Mapping) or not isinstance(item.get("text"), str):
                 skipped += 1
                 continue
-            text = _squash(item["text"], MAX_TEXT)
-            if not text:
+            text_value = squash(item["text"], MAX_TEXT)
+            if not text_value:
                 skipped += 1
                 continue
-            done = bool(item.get("done")) or item.get("status") == "done"
             raw_status = item.get("status")
-            status = (
-                raw_status
-                if raw_status in STATUS_LABELS
-                else ("done" if done else "todo")
-            )
-            if done:
+            status = raw_status if raw_status in STATUS_LABELS else "todo"
+            if item.get("done") is True:
                 status = "done"
             elif status == "done":
                 status = "todo"
             assignee = item.get("assignee")
-            assignee = (
-                _squash(assignee, MAX_ASSIGNEE) if isinstance(assignee, str) else ""
+            assignee_value = (
+                squash(assignee, MAX_ASSIGNEE) if isinstance(assignee, str) else ""
             )
             try:
-                due = validate_due(item.get("due"))
+                due_value = validate_due(item.get("due"))
             except ValidationError:
-                due = None
-            created = _parse_dt(item.get("created")) or self.now()
-            completed = _parse_dt(item.get("completed_at")) or (
+                due_value = None
+            created = parse_dt(item.get("created")) or self.now()
+            completed = parse_dt(item.get("completed_at")) or (
                 created if status == "done" else None
             )
-            prev = item.get("prev_status")
-            prev = prev if prev in STATUS_LABELS and prev != "done" else "todo"
+            previous = item.get("prev_status")
+            if previous not in STATUS_LABELS or previous == "done":
+                previous = "todo"
             rows.append(
                 (
-                    text,
+                    owner,
+                    text_value,
                     status,
-                    assignee,
-                    due.isoformat() if due else None,
-                    _iso(created),
-                    _iso(completed) if status == "done" else None,
-                    prev,
+                    assignee_value,
+                    due_value.isoformat() if due_value else None,
+                    iso(created),
+                    iso(completed) if status == "done" and completed else None,
+                    previous,
                 )
             )
         if not rows:
             return 0, skipped
-        with self._write() as conn:
-            room = MAX_TASKS - conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
-            if len(rows) > room:
-                skipped += len(rows) - max(room, 0)
-                rows = rows[: max(room, 0)]
-            conn.executemany(
-                "INSERT INTO tasks (text, status, assignee, due, created, completed_at, prev_status) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                rows,
+        with self._db.write() as conn:
+            current = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS n FROM tasks WHERE user_id = ?", (owner,)
+                ).fetchone()["n"]
             )
-        logger.info("imported %s tasks (%s skipped)", len(rows), skipped)
+            room = max(0, MAX_TASKS_PER_USER - current)
+            skipped += max(0, len(rows) - room)
+            rows = rows[:room]
+            if rows:
+                conn.executemany(
+                    "INSERT INTO tasks (user_id, text, status, assignee, due, created, "
+                    "completed_at, prev_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
         return len(rows), skipped
-
-
-# ---------------------------------------------------------------------------
-# Default service + module-level functions (what views and tools import)
-# ---------------------------------------------------------------------------
-_default: Optional[TaskService] = None
-_default_lock = threading.Lock()
-
-
-def get_service() -> TaskService:
-    """The shared service, created on first use."""
-    global _default
-    with _default_lock:
-        if _default is None:
-            _default = TaskService()
-        return _default
-
-
-def configure(
-    db_path: Union[str, Path, None] = None,
-    *,
-    clock: Optional[Callable[[], datetime]] = None,
-) -> TaskService:
-    """Replace the shared service (a different database path, or a fake clock in tests)."""
-    global _default
-    with _default_lock:
-        _default = TaskService(db_path, clock=clock)
-        return _default
-
-
-def create_task(
-    text: str, *, assignee: Optional[str] = "", due: Any = None, status: str = "todo"
-) -> Task:
-    return get_service().create_task(text, assignee=assignee, due=due, status=status)
-
-
-def get_task(task_id: int) -> Task:
-    return get_service().get_task(task_id)
-
-
-def list_tasks(**filters: Any) -> List[Task]:
-    return get_service().list_tasks(**filters)
-
-
-def update_task(task_id: int, **fields: Any) -> Task:
-    return get_service().update_task(task_id, **fields)
-
-
-def delete_task(task_id: int) -> Task:
-    return get_service().delete_task(task_id)
-
-
-def set_status(task_id: int, status: str) -> Task:
-    return get_service().set_status(task_id, status)
-
-
-def toggle_done(task_id: int, done: Optional[bool] = None) -> Task:
-    return get_service().toggle_done(task_id, done)
-
-
-def clear_completed() -> int:
-    return get_service().clear_completed()
-
-
-def clear_all() -> int:
-    return get_service().clear_all()
-
-
-def get_stats(now: Optional[datetime] = None) -> Dict[str, int]:
-    return get_service().get_stats(now)
-
-
-def import_tasks(items: Iterable[Mapping[str, Any]]) -> Tuple[int, int]:
-    return get_service().import_tasks(items)

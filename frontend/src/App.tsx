@@ -1,5 +1,5 @@
-
-import { useState } from "react";
+import { useCallback, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Files, WifiSlash } from "@phosphor-icons/react";
 import { Board } from "./components/Board";
 import { Header } from "./components/Header";
@@ -15,6 +15,7 @@ import { useToday } from "./hooks/useToday";
 import { TABS } from "./types";
 import type { StatusId, View } from "./types";
 import { Auth } from "./components/Auth";
+import { AuthProvider, useAuth } from "./auth/AuthContext";
 import "./styles/auth.css";
 
 function Workspace() {
@@ -90,6 +91,7 @@ function Workspace() {
               setPrefs={setPrefs}
               onToggle={actions.toggle}
               onDelete={actions.remove}
+              onUpdate={actions.update}
             />
           </div>
 
@@ -118,6 +120,7 @@ function Workspace() {
         onStatus={actions.setStatus}
         onDelete={actions.remove}
         onClear={actions.clear}
+        onUpdate={actions.update}
       />
     );
   } else if (prefs.tab === "Board") {
@@ -179,16 +182,36 @@ function Workspace() {
     </main>
   );
 }
-export default function App() {
-  const [showWorkspace, setShowWorkspace] = useState(false);
 
-  if (!showWorkspace) {
+/** Decides what to show: a loading screen while the session is checked, then sign-in or the app. */
+function Gate() {
+  const { user, loading } = useAuth();
+
+  if (loading) {
     return (
-      <Auth
-        onContinue={() => setShowWorkspace(true)}
-      />
+      <main className="page" aria-busy="true" aria-live="polite">
+        <div className="shell">
+          <LoadingSkeleton />
+        </div>
+      </main>
     );
   }
 
-  return <Workspace />;
+  // `key` makes React build a fresh Workspace for each user, so no local UI state (open search
+  // box, typed query) from one account can carry over to the next.
+  return user ? <Workspace key={user.id} /> : <Auth />;
+}
+
+export default function App() {
+  const queryClient = useQueryClient();
+
+  // Whenever the identity changes (sign-in, sign-up, sign-out, expired session) throw away every
+  // cached server response, so one account's tasks can never appear for the next.
+  const handleSessionChange = useCallback(() => queryClient.clear(), [queryClient]);
+
+  return (
+    <AuthProvider onSessionChange={handleSessionChange}>
+      <Gate />
+    </AuthProvider>
+  );
 }

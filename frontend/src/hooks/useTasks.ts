@@ -2,7 +2,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import { api } from "../api";
 import { useToast } from "../components/Toasts";
 import { STATUS_LABEL } from "../types";
-import type { NewTask, StatusId, Task } from "../types";
+import type { NewTask, StatusId, Task, TaskPatch } from "../types";
 
 export const keys = { tasks: ["tasks"] as const, stats: ["stats"] as const };
 
@@ -31,6 +31,14 @@ function withStatus(task: Task, status: StatusId): Task {
 function withDone(task: Task, done: boolean): Task {
   if (done === task.done) return task;
   return withStatus(task, done ? "done" : task.prev_status !== "done" ? task.prev_status : "todo");
+}
+
+function withPatch(task: Task, patch: TaskPatch): Task {
+  let next = patch.status !== undefined ? withStatus(task, patch.status) : task;
+  if (patch.text !== undefined) next = { ...next, text: patch.text };
+  if (patch.assignee !== undefined) next = { ...next, assignee: patch.assignee };
+  if (patch.due !== undefined) next = { ...next, due: patch.due };
+  return next;
 }
 
 interface MutationOptions<V, R> {
@@ -76,6 +84,12 @@ export function useTaskActions() {
     fn: ({ id, status }) => api.update(id, { status }),
     apply: (tasks, { id, status }) => tasks.map((t) => (t.id === id ? withStatus(t, status) : t)),
   });
+
+  const update = useTaskMutation<{ id: number; patch: TaskPatch }, Task>({
+  fn: ({ id, patch }) => api.update(id, patch),
+  apply: (tasks, { id, patch }) => tasks.map((t) => (t.id === id ? withPatch(t, patch) : t)),
+});
+
   const remove = useTaskMutation<number, Task>({
     fn: api.remove,
     apply: (tasks, id) => tasks.filter((t) => t.id !== id),
@@ -91,6 +105,7 @@ export function useTaskActions() {
     create: (task: NewTask) => create.mutateAsync(task),
     toggle: (id: number, done: boolean) => toggle.mutate({ id, done }),
     setStatus: (id: number, next: StatusId) => status.mutate({ id, status: next }),
+    update: (id: number, patch: TaskPatch) => update.mutate({ id, patch }),
     remove: (id: number) => remove.mutate(id),
     clear: (scope: "completed" | "all") => clear.mutate(scope),
     creating: create.isPending,

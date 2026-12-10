@@ -3,11 +3,18 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
+from .database import MAX_LIST_NAME
 from .service import MAX_ASSIGNEE, MAX_TEXT
 
+# Length caps here only bound the payload (2x the real limit). The real rules and their friendly
+# messages live in the service layer.
 
+
+# ---------------------------------------------------------------------------
+# Tasks / items
+# ---------------------------------------------------------------------------
 class TaskOut(BaseModel):
     id: int
     text: str
@@ -19,6 +26,7 @@ class TaskOut(BaseModel):
     created: datetime
     completed_at: Optional[datetime] = None
     prev_status: str = "todo"
+    list_id: Optional[int] = None
 
 
 class TaskCreate(BaseModel):
@@ -26,6 +34,7 @@ class TaskCreate(BaseModel):
     assignee: str = Field("", max_length=MAX_ASSIGNEE * 2)
     due: Optional[date] = None
     status: str = "todo"
+    list_id: Optional[int] = Field(None, ge=1)
 
 
 class TaskPatch(BaseModel):
@@ -35,12 +44,43 @@ class TaskPatch(BaseModel):
     assignee: Optional[str] = None
     due: Optional[date] = None
     status: Optional[str] = None
+    list_id: Optional[int] = Field(None, ge=1)
+
+
+class ItemCreate(BaseModel):
+    """A new item inside a list; the list comes from the URL."""
+
+    text: str = Field(..., max_length=MAX_TEXT * 2)
 
 
 class ToggleBody(BaseModel):
     done: Optional[bool] = None
 
 
+# ---------------------------------------------------------------------------
+# Lists
+# ---------------------------------------------------------------------------
+class ListCreate(BaseModel):
+    name: str = Field(..., max_length=MAX_LIST_NAME * 2)
+
+
+class ListPatch(BaseModel):
+    name: str = Field(..., max_length=MAX_LIST_NAME * 2)
+
+
+class ListOut(BaseModel):
+    # extra="allow": any additional keys the list's to_dict() returns (item counts, etc.)
+    # pass through to the client instead of being dropped or causing an error.
+    model_config = ConfigDict(extra="allow")
+
+    id: int
+    name: str
+    created: Optional[datetime] = None
+
+
+# ---------------------------------------------------------------------------
+# Stats / misc
+# ---------------------------------------------------------------------------
 class StatsOut(BaseModel):
     total: int
     completed: int

@@ -66,3 +66,5 @@ export interface Prefs {
   statuses: StatusId[];
   sched: ScheduleFilter;
 }
+
+export type TaskPatch = Partial<Pick<NewTask, "text" | "assignee" | "due" | "status">>;

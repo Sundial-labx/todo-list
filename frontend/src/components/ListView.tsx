@@ -1,12 +1,12 @@
-
 import { useState } from "react";
 import { ListBullets, Trash, Warning } from "@phosphor-icons/react";
 
 import { filterTasks, sortTasks } from "../lib/filter";
-import { formatCreated, formatDue } from "../lib/dates";
+import { formatCreated } from "../lib/dates";
 import { STATUS_LABEL, STATUS_ORDER, VIEWS } from "../types";
-import type { Prefs, StatusId, Stats, Task } from "../types";
-import { EmptyState, Segmented, TaskCheck } from "./ui";
+import type { Prefs, StatusId, Stats, Task, TaskPatch } from "../types";
+import { EmptyState, Segmented } from "./ui";
+import { EditableTitle, InlineDate } from "./InlineEdit";
 
 interface Props {
   tasks: Task[];
@@ -18,6 +18,7 @@ interface Props {
   onStatus: (id: number, status: StatusId) => void;
   onDelete: (id: number) => void;
   onClear: (scope: "completed" | "all") => void;
+  onUpdate: (id: number, patch: TaskPatch) => void;
 }
 
 export function ListView({
@@ -30,6 +31,7 @@ export function ListView({
   onStatus,
   onDelete,
   onClear,
+  onUpdate,
 }: Props) {
   const [confirming, setConfirming] = useState(false);
 
@@ -122,10 +124,10 @@ export function ListView({
               >
                 <div className="list-card__main">
                   <div className="list-card__task">
-                    <TaskCheck
-                      checked={task.done}
-                      label={task.text}
-                      onChange={(done) => onToggle(task.id, done)}
+                    <EditableTitle
+                      task={task}
+                      onToggle={onToggle}
+                      onRename={(id, text) => onUpdate(id, { text })}
                     />
                   </div>
 
@@ -136,7 +138,13 @@ export function ListView({
                     <span className="list-card__separator">·</span>
                     <span>Added {formatCreated(task.created)}</span>
                     <span className="list-card__separator">·</span>
-                    <span>Due {formatDue(task.due)}</span>
+                    <span>
+                      Due{" "}
+                      <InlineDate
+                        task={task}
+                        onChange={(id, due) => onUpdate(id, { due })}
+                      />
+                    </span>
                   </div>
                 </div>
 

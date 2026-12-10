@@ -1,12 +1,13 @@
-
 import { useState } from "react";
 import type { FormEvent } from "react";
 import {
   DownloadSimple,
   MagnifyingGlass,
   Plus,
+  SignOut,
 } from "@phosphor-icons/react";
 import { api } from "../api";
+import { useAuth } from "../auth/AuthContext";
 import {
   MAX_ASSIGNEE,
   MAX_TEXT,
@@ -29,6 +30,8 @@ interface HeaderProps {
 }
 
 export function Header(p: HeaderProps) {
+  const { signOut } = useAuth();
+
   return (
     <>
       <header className="header header--redesigned">
@@ -73,6 +76,15 @@ export function Header(p: HeaderProps) {
           >
             <Plus size={19} weight="bold" />
             <span>Add task</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn--secondary"
+            onClick={() => void signOut()}
+          >
+            <SignOut size={18} />
+            <span>Log out</span>
           </button>
         </div>
       </header>

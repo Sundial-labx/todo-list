@@ -1,5 +1,5 @@
 import { TaskMark } from "./TaskMark";
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -7,28 +7,86 @@ import {
   EyeSlash,
   LockKey,
   EnvelopeSimple,
-  User,
   CheckCircle,
 } from "@phosphor-icons/react";
+import { useAuth } from "../auth/AuthContext";
+import { ApiError, errorMessage } from "../lib/api";
 
 type AuthMode = "login" | "signup" | "forgot";
+type Field = "username" | "password";
 
-export function Auth({
-  onContinue,
-}: {
-  onContinue: () => void;
-}) {
+interface Problem {
+  message: string;
+  field?: Field;
+}
+
+// Same limits as the backend (security.py). The server stays the authority: these only save a
+// round trip for obvious mistakes, and its own messages are shown for everything else.
+const USERNAME_MIN = 3;
+const USERNAME_MAX = 64;
+const PASSWORD_MIN = 8;
+const PASSWORD_MAX = 128;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function check(mode: AuthMode, identifier: string, password: string): Problem | null {
+  if (mode === "forgot") {
+    return EMAIL_PATTERN.test(identifier)
+      ? null
+      : { message: "Please enter a valid email address.", field: "username" };
+  }
+
+  if (!identifier) {
+    return { message: "Please enter your email or username.", field: "username" };
+  }
+
+  if (mode === "signup") {
+    if (identifier.length < USERNAME_MIN || identifier.length > USERNAME_MAX) {
+      return {
+        message: `Your email or username must be ${USERNAME_MIN}-${USERNAME_MAX} characters.`,
+        field: "username",
+      };
+    }
+    if (password.length < PASSWORD_MIN) {
+      return {
+        message: `Your password must be at least ${PASSWORD_MIN} characters.`,
+        field: "password",
+      };
+    }
+  } else if (!password) {
+    return { message: "Please enter your password.", field: "password" };
+  }
+
+  if (password.length > PASSWORD_MAX) {
+    return { message: `Passwords can be at most ${PASSWORD_MAX} characters.`, field: "password" };
+  }
+  return null;
+}
+
+function fieldOf(err: unknown): Field | undefined {
+  if (err instanceof ApiError && (err.field === "username" || err.field === "password")) {
+    return err.field;
+  }
+  return undefined;
+}
+
+export function Auth() {
+  const { signIn, signUp, error: sessionNotice, clearError } = useAuth();
+
   const [mode, setMode] = useState<AuthMode>("login");
   const [showPassword, setShowPassword] = useState(false);
-  const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [message, setMessage] = useState("");
+  const [problem, setProblem] = useState<Problem | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
 
+  const emailRef = useRef<HTMLInputElement>(null);
+  const passwordRef = useRef<HTMLInputElement>(null);
+
   const resetFeedback = () => {
-    setMessage("");
+    setProblem(null);
     setSubmitted(false);
+    clearError();
   };
 
   const changeMode = (nextMode: AuthMode) => {
@@ -36,32 +94,44 @@ export function Auth({
     resetFeedback();
   };
 
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+  const fail = (next: Problem) => {
+    setProblem(next);
+    (next.field === "password" ? passwordRef : emailRef).current?.focus();
+  };
+
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (submitting) return;
     resetFeedback();
 
-    if (mode === "signup" && name.trim().length < 2) {
-      setMessage("Please enter your full name.");
+    const identifier = email.trim();
+    const invalid = check(mode, identifier, password);
+    if (invalid) {
+      fail(invalid);
       return;
     }
 
-    if (!email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      setMessage("Please enter a valid email address.");
+    if (mode === "forgot") {
+      // Password reset by email is not built on the backend yet, so nothing is sent.
+      setSubmitted(true);
       return;
     }
 
-    if (mode !== "forgot" && password.length < 8) {
-      setMessage("Your password must be at least 8 characters.");
-      return;
+    setSubmitting(true);
+    try {
+      if (mode === "login") await signIn(identifier, password);
+      else await signUp(identifier, password);
+      // Success: the auth context now holds the user and the app swaps this screen for the workspace.
+    } catch (err) {
+      fail({ message: errorMessage(err), field: fieldOf(err) });
+      setSubmitting(false);
     }
-
-    // Frontend preview only. Backend authentication will be integrated separately.
-    setSubmitted(true);
   };
 
   const isLogin = mode === "login";
   const isSignup = mode === "signup";
   const isForgot = mode === "forgot";
+  const message = problem?.message ?? null;
 
   return (
     <main className="auth-page">
@@ -81,34 +151,21 @@ export function Auth({
 
                 <span className="auth-eyebrow">REQUEST RECEIVED</span>
 
-                <h1>
-                  {isForgot
-                    ? "Check your inbox."
-                    : isSignup
-                      ? "You're on your way."
-                      : "Looking good."}
-                </h1>
+                <h1>Reset isn&apos;t available yet.</h1>
 
                 <p>
-                  {isForgot
-                    ? "Password reset will be available once authentication is connected."
-                    : "The authentication interface is ready. Account access will be enabled when the backend integration is complete."}
+                  Password reset by email hasn&apos;t been set up, so no message was sent.
+                  Please contact whoever manages this workspace to get back in.
                 </p>
 
                 <button
-  className="auth-primary-btn"
-  type="button"
-  onClick={() => {
-    if (isForgot) {
-      changeMode("login");
-    } else {
-      onContinue();
-    }
-  }}
->
-  {isForgot ? "Back to login" : "Continue to workspace"}
-  <ArrowRight size={18} />
-</button>
+                  className="auth-primary-btn"
+                  type="button"
+                  onClick={() => changeMode("login")}
+                >
+                  Back to login
+                  <ArrowRight size={18} />
+                </button>
               </div>
             ) : (
               <>
@@ -150,32 +207,24 @@ export function Auth({
                 </div>
 
                 <form className="auth-form" onSubmit={handleSubmit} noValidate>
-                  {isSignup && (
-                    <label className="auth-field">
-                      <span>Full name</span>
-                      <div className="auth-input-wrap">
-                        <User size={19} />
-                        <input
-                          type="text"
-                          placeholder="Enter your full name"
-                          value={name}
-                          onChange={(event) => setName(event.target.value)}
-                          autoComplete="name"
-                        />
-                      </div>
-                    </label>
-                  )}
-
                   <label className="auth-field">
-                    <span>Email address</span>
+                    <span>{isForgot ? "Email address" : "Email or username"}</span>
                     <div className="auth-input-wrap">
                       <EnvelopeSimple size={19} />
                       <input
-                        type="email"
-                        placeholder="you@example.com"
+                        ref={emailRef}
+                        type={isForgot ? "email" : "text"}
+                        placeholder={isForgot ? "you@example.com" : "Email or username"}
                         value={email}
                         onChange={(event) => setEmail(event.target.value)}
-                        autoComplete="email"
+                        autoComplete="username"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        maxLength={256}
+                        disabled={submitting}
+                        aria-invalid={problem?.field === "username"}
+                        aria-describedby={message ? "auth-message" : undefined}
                       />
                     </div>
                   </label>
@@ -186,6 +235,7 @@ export function Auth({
                       <div className="auth-input-wrap">
                         <LockKey size={19} />
                         <input
+                          ref={passwordRef}
                           type={showPassword ? "text" : "password"}
                           placeholder="Enter your password"
                           value={password}
@@ -193,6 +243,10 @@ export function Auth({
                           autoComplete={
                             isLogin ? "current-password" : "new-password"
                           }
+                          maxLength={1024}
+                          disabled={submitting}
+                          aria-invalid={problem?.field === "password"}
+                          aria-describedby={message ? "auth-message" : undefined}
                         />
                         <button
                           type="button"
@@ -229,18 +283,26 @@ export function Auth({
                     </div>
                   )}
 
-                  {message && (
-                    <p className="auth-error" role="alert">
+                  {message ? (
+                    <p className="auth-error" id="auth-message" role="alert">
                       {message}
                     </p>
-                  )}
+                  ) : sessionNotice ? (
+                    <p className="auth-error" id="auth-message" role="status">
+                      {sessionNotice}
+                    </p>
+                  ) : null}
 
-                  <button className="auth-primary-btn" type="submit">
-                    {isLogin
-                      ? "Sign in"
-                      : isSignup
-                        ? "Create account"
-                        : "Send reset instructions"}
+                  <button className="auth-primary-btn" type="submit" disabled={submitting}>
+                    {submitting
+                      ? isLogin
+                        ? "Signing in…"
+                        : "Creating account…"
+                      : isLogin
+                        ? "Sign in"
+                        : isSignup
+                          ? "Create account"
+                          : "Send reset instructions"}
                     <ArrowRight size={18} />
                   </button>
                 </form>
@@ -253,6 +315,7 @@ export function Auth({
                     <button
                       type="button"
                       className="auth-text-btn"
+                      disabled={submitting}
                       onClick={() => changeMode(isLogin ? "signup" : "login")}
                     >
                       {isLogin ? "Create account" : "Sign in"}
